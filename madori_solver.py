@@ -13,9 +13,15 @@ def main():
     model = cp_model.CpModel()
 
     # ── Inputs ────────────────────────────────────────────────────────────────
-    grid      = 13
+    grid_w    = 13   # 敷地幅 (m)
+    grid_h    = 13   # 敷地奥行き (m)
     scale     = 10   # 0.1m単位（離散化）
     min_tsubo = 35   # 最小延床面積（坪）
+
+    # 用途地域による法規制
+    coverage_ratio   = 0.60   # 建蔽率
+    floor_area_ratio = 1.50   # 容積率
+    max_height_m     = 10.0   # 高さ制限 (m)
 
     # Fixed rooms: (name, floor, min_w_m, min_h_m, min_area_m2)
     # 廊下は指定しない — フットプリットから全室を引いた残余スペースが廊下になる
@@ -43,7 +49,9 @@ def main():
     )
     # ──────────────────────────────────────────────────────────────────────────
 
-    site_area = (grid * scale) ** 2  # units²
+    site_w    = grid_w * scale   # units
+    site_h    = grid_h * scale   # units
+    site_area = site_w * site_h  # units²
 
     def u(m):   return math.ceil(m * scale)        # metres → units (ceiling)
     def u2(m2): return math.ceil(m2 * scale ** 2)  # m² → units² (ceiling)
@@ -59,25 +67,26 @@ def main():
     # Building footprint — shared across all floors (same anchor x, y)
     min_width = 3 * scale
     min_depth = 4 * scale
-    width = model.NewIntVar(min_width, grid * scale, 'width')
-    depth = model.NewIntVar(min_depth, grid * scale, 'depth')
+    width = model.NewIntVar(min_width, site_w, 'width')
+    depth = model.NewIntVar(min_depth, site_h, 'depth')
 
     # Building position on site (anchor — same for all floors)
-    ax = model.NewIntVar(0, grid * scale, 'ax')
-    ay = model.NewIntVar(0, grid * scale, 'ay')
+    ax = model.NewIntVar(0, site_w, 'ax')
+    ay = model.NewIntVar(0, site_h, 'ay')
 
-    # Height derived from num_floors
-    floor_height    = 27
-    building_height = num_floors * floor_height
+    # Height derived from num_floors; capped by height limit
+    floor_height        = 27  # units (2.7m per floor)
+    max_height_units    = math.floor(max_height_m * scale)
+    building_height     = min(num_floors * floor_height, max_height_units)
 
-    # 1. 建蔽率 (Building coverage ratio, max 60%)
-    max_coverage_area = int(0.6 * site_area)
+    # 1. 建蔽率
+    max_coverage_area = int(coverage_ratio * site_area)
     coverage_area = model.NewIntVar(0, max_coverage_area, 'coverage_area')
     model.AddMultiplicationEquality(coverage_area, [width, depth])
     model.Add(coverage_area <= max_coverage_area)
 
-    # 2. 容積率 (Floor area ratio, max 150%)
-    max_total_floor_area = int(1.5 * site_area)
+    # 2. 容積率
+    max_total_floor_area = int(floor_area_ratio * site_area)
     total_floor_area = model.NewIntVar(0, max_total_floor_area, 'total_floor_area')
     model.Add(total_floor_area == coverage_area * num_floors)
     model.Add(total_floor_area <= max_total_floor_area)
@@ -92,14 +101,14 @@ def main():
     model.Add(3 * width >= depth)
 
     # 5. Building must fit within the site
-    model.Add(ax + width <= grid * scale)
-    model.Add(ay + depth <= grid * scale)
+    model.Add(ax + width <= site_w)
+    model.Add(ay + depth <= site_h)
 
     # 6. Pack rooms per floor
     #    room_vars entry: (name, rx, ry, rw, rh, is_present_or_None)
     #      is_present = None  → fixed room (always present)
     #      is_present = BoolVar → optional room
-    max_dim     = grid * scale
+    max_dim     = max(site_w, site_h)
     floors_vars = []
     bedroom_bools = []
 
@@ -130,6 +139,10 @@ def main():
                 model.AddMultiplicationEquality(room_area, [rw, rh])
                 model.Add(room_area >= min_area)
 
+            # Aspect ratio: neither dimension more than 2× the other
+            model.Add(2 * rw >= rh)
+            model.Add(2 * rh >= rw)
+
             room_vars.append((name, rx, ry, rw, rh, None))
 
         # Optional bedrooms on 2F
@@ -158,6 +171,10 @@ def main():
                 model.AddMultiplicationEquality(room_area, [rw, rh])
                 model.Add(room_area >= u2(ba)).OnlyEnforceIf(is_present)
 
+                # Aspect ratio (unconditional — holds when present OR not)
+                model.Add(2 * rw >= rh)
+                model.Add(2 * rh >= rw)
+
                 bedroom_bools.append(is_present)
                 room_vars.append((f'bedroom_{i + 1}', rx, ry, rw, rh, is_present))
 
@@ -171,7 +188,7 @@ def main():
     #    + w_south  × width          (採光: south facade length)
     #    − w_perim  × (width+depth)  (建設コスト: half-perimeter)
     #    + w_rooms  × Σ bedrooms     (部屋数)
-    half_perimeter = model.NewIntVar(0, 2 * grid * scale, 'half_perimeter')
+    half_perimeter = model.NewIntVar(0, site_w + site_h, 'half_perimeter')
     model.Add(half_perimeter == width + depth)
 
     model.Maximize(
@@ -196,7 +213,9 @@ def main():
         W        = solver.Value(width) / scale
         D        = solver.Value(depth) / scale
 
-        print("Solution found:")
+        status_label = "最適解" if status == cp_model.OPTIMAL else "暫定解 (タイムアウト)"
+        print(f"Solution found [{status_label}]:")
+        print(f"  Objective: {solver.ObjectiveValue():.1f}  (best bound: {solver.BestObjectiveBound():.1f})")
         print(f"Width:           {W} m")
         print(f"Depth:           {D} m")
         print(f"Floors:          {num_floors}")
@@ -229,7 +248,7 @@ def main():
             hallway_per_floor.append(hallway_m2)
             print(f"{'廊下':<12}  {'(残余)':<28}  {hallway_m2:>6.2f}m²  {to_jou(hallway_m2):>4.1f}")
 
-        visualize(solver, ax, ay, width, depth, floors_vars, scale, grid,
+        visualize(solver, ax, ay, width, depth, floors_vars, scale, grid_w, grid_h,
                   building_height, cov_m2, total_m2, n_beds, weights,
                   hallway_per_floor)
     else:
@@ -249,14 +268,15 @@ ROOM_COLORS = {
 }
 
 
-def visualize(solver, ax_var, ay_var, width, depth, floors_vars, scale, grid,
+def visualize(solver, ax_var, ay_var, width, depth, floors_vars, scale, grid_w, grid_h,
               building_height, cov_m2, total_m2, n_beds, weights,
               hallway_per_floor):
     AX = solver.Value(ax_var) / scale
     AY = solver.Value(ay_var) / scale
     W  = solver.Value(width)  / scale
     D  = solver.Value(depth)  / scale
-    S  = grid
+    SW = grid_w   # site width (m)
+    SH = grid_h   # site height (m)
     num_floors = len(floors_vars)
 
     fig, axes = plt.subplots(1, num_floors,
@@ -273,17 +293,17 @@ def visualize(solver, ax_var, ay_var, width, depth, floors_vars, scale, grid,
     for f_idx, room_vars in enumerate(floors_vars):
         subplot = axes[0][f_idx]
         subplot.set_title(f"{f_idx + 1}F", fontsize=10)
-        subplot.set_xlim(-0.5, S + 0.5)
-        subplot.set_ylim(-0.5, S + 0.5)
+        subplot.set_xlim(-0.5, SW + 0.5)
+        subplot.set_ylim(-0.5, SH + 0.5)
         subplot.set_aspect('equal')
         subplot.set_xlabel('x (m)')
         subplot.set_ylabel('y (m)')
         subplot.grid(True, linestyle=':', linewidth=0.4, alpha=0.4)
-        subplot.set_xticks(range(S + 1))
-        subplot.set_yticks(range(S + 1))
+        subplot.set_xticks(range(SW + 1))
+        subplot.set_yticks(range(SH + 1))
 
         subplot.add_patch(patches.Rectangle(
-            (0, 0), S, S, linewidth=2, edgecolor='#333',
+            (0, 0), SW, SH, linewidth=2, edgecolor='#333',
             facecolor='#F0F0E8', zorder=0
         ))
         subplot.add_patch(patches.Rectangle(
