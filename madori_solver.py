@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import matplotlib.font_manager as fm
 from ortools.sat.python import cp_model
+from room_spec import RoomSpec
 
 # Use IPAGothic for Japanese character support
 _JP_FONT = fm.FontProperties(fname='/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf')
@@ -23,20 +24,17 @@ def main():
     floor_area_ratio = 1.50   # 容積率
     max_height_m     = 10.0   # 高さ制限 (m)
 
-    # Fixed rooms: (name, floor, min_w_m, min_h_m, min_area_m2)
-    # 廊下は指定しない — フットプリットから全室を引いた残余スペースが廊下になる
-    fixed_rooms = [
-        ('genkan',    1, 0.9,  0.9,  1.65),
-        ('ldk',       1, 3.0,  3.0,  16.5),
-        ('bath',      1, 1.6,  1.6,  2.5),
-        ('laundry',   1, 1.5,  1.5,  2.0),
-        ('toilet_1f', 1, 0.8,  1.0,  0.8),
-        ('toilet_2f', 2, 0.8,  1.0,  0.8),
+    # 部屋定義 — RoomSpec で統一
+    # 廊下は指定しない — フットプリントから全室を引いた残余スペースが廊下になる
+    rooms = [
+        RoomSpec(name='genkan',  floors=1,      min_w_m=0.9, min_h_m=0.9, min_area_m2=1.65),
+        RoomSpec(name='ldk',     floors=1,      min_w_m=3.0, min_h_m=3.0, min_area_m2=16.5, max_area_m2=30.0),
+        RoomSpec(name='bath',    floors=1,      min_w_m=1.6, min_h_m=1.6, max_w_m=1.6, max_h_m=1.6),
+        RoomSpec(name='laundry', floors=1,      min_w_m=1.5, min_h_m=1.5, min_area_m2=2.0),
+        RoomSpec(name='toilet',  floors=[1, 2], min_w_m=0.8, min_h_m=1.0, min_area_m2=0.8),
+        RoomSpec(name='bedroom', floors=2,      min_w_m=2.7, min_h_m=2.7, min_area_m2=7.4, max_aspect=1.5,
+                 count=(1, 3)),
     ]
-
-    # Optional bedrooms on 2F: range(min_count, max_count + 1)
-    bedroom_count = range(1, 4)       # at least 1, at most 3
-    bedroom_spec  = (2.7, 2.7, 7.4)  # min_w_m, min_h_m, min_area_m2
 
     # Multi-objective weights (all terms in grid units)
     #   south_facade : 採光 — maximize building width (south-facing wall)
@@ -56,13 +54,16 @@ def main():
     def u(m):   return math.ceil(m * scale)        # metres → units (ceiling)
     def u2(m2): return math.ceil(m2 * scale ** 2)  # m² → units² (ceiling)
 
-    # Derive floors_spec from fixed_rooms
-    num_floors  = max(f for _, f, *_ in fixed_rooms)
-    floors_spec = [
-        [(name, u(w), u(h), u2(a) if a is not None else 0)
-         for name, f, w, h, a in fixed_rooms if f == floor_idx]
-        for floor_idx in range(1, num_floors + 1)
-    ]
+    # (spec, floor_idx) のフラットリストを作成
+    spec_entries = []
+    for spec in rooms:
+        for f in spec.floor_list:
+            spec_entries.append((spec, f))
+
+    num_floors = max(f for _, f in spec_entries)
+    entries_by_floor = {}
+    for f in range(1, num_floors + 1):
+        entries_by_floor[f] = [(s, fi) for s, fi in spec_entries if fi == f]
 
     # Building footprint — shared across all floors (same anchor x, y)
     min_width = 3 * scale
@@ -106,83 +107,93 @@ def main():
 
     # 6. Pack rooms per floor
     #    room_vars entry: (name, rx, ry, rw, rh, is_present_or_None)
-    #      is_present = None  → fixed room (always present)
+    #      is_present = None    → fixed room (always present)
     #      is_present = BoolVar → optional room
-    max_dim     = max(site_w, site_h)
-    floors_vars = []
+    max_dim       = max(site_w, site_h)
+    floors_vars   = []
     bedroom_bools = []
 
-    for f_idx, rooms_spec in enumerate(floors_spec):
+    for floor in range(1, num_floors + 1):
         x_intervals = []
         y_intervals = []
         room_vars   = []
-        tag = f'f{f_idx + 1}'
+        tag = f'f{floor}'
 
-        # Fixed rooms
-        for name, min_w, min_h, min_area in rooms_spec:
-            full = f'{name}_{tag}'
-            rx     = model.NewIntVar(0, max_dim, f'{full}_x')
-            ry     = model.NewIntVar(0, max_dim, f'{full}_y')
-            rw     = model.NewIntVar(min_w, max_dim, f'{full}_w')
-            rh     = model.NewIntVar(min_h, max_dim, f'{full}_h')
-            rx_end = model.NewIntVar(0, max_dim, f'{full}_x_end')
-            ry_end = model.NewIntVar(0, max_dim, f'{full}_y_end')
+        for spec, _ in entries_by_floor[floor]:
+            is_optional = spec.is_optional
+            asp = round(spec.max_aspect * 10)  # e.g. 2.0→20, 1.5→15
+            bools_for_spec = []
 
-            x_intervals.append(model.NewIntervalVar(rx, rw, rx_end, f'{full}_xiv'))
-            y_intervals.append(model.NewIntervalVar(ry, rh, ry_end, f'{full}_yiv'))
+            for i in range(spec.count_max):
+                # Instance name
+                if spec.count_max == 1:
+                    inst_name = spec.name
+                    full = f'{spec.name}_{tag}'
+                else:
+                    inst_name = f'{spec.name}_{i + 1}'
+                    full = f'{spec.name}_{i + 1}_{tag}'
 
-            model.Add(rx_end <= width)
-            model.Add(ry_end <= depth)
-
-            if min_area > 0:
-                room_area = model.NewIntVar(0, max_dim ** 2, f'{full}_area')
-                model.AddMultiplicationEquality(room_area, [rw, rh])
-                model.Add(room_area >= min_area)
-
-            # Aspect ratio: neither dimension more than 2× the other
-            model.Add(2 * rw >= rh)
-            model.Add(2 * rh >= rw)
-
-            room_vars.append((name, rx, ry, rw, rh, None))
-
-        # Optional bedrooms on 2F
-        if f_idx == 1:
-            for i in range(bedroom_count.stop - 1):
-                full = f'bedroom_{i + 1}_{tag}'
-                is_present = model.NewBoolVar(f'{full}_present')
-
-                bw, bh, ba = bedroom_spec
                 rx     = model.NewIntVar(0, max_dim, f'{full}_x')
                 ry     = model.NewIntVar(0, max_dim, f'{full}_y')
-                rw     = model.NewIntVar(u(bw), max_dim, f'{full}_w')
-                rh     = model.NewIntVar(u(bh), max_dim, f'{full}_h')
+                rw     = model.NewIntVar(u(spec.min_w_m), max_dim, f'{full}_w')
+                rh     = model.NewIntVar(u(spec.min_h_m), max_dim, f'{full}_h')
                 rx_end = model.NewIntVar(0, max_dim, f'{full}_x_end')
                 ry_end = model.NewIntVar(0, max_dim, f'{full}_y_end')
 
-                x_intervals.append(model.NewOptionalIntervalVar(
-                    rx, rw, rx_end, is_present, f'{full}_xiv'))
-                y_intervals.append(model.NewOptionalIntervalVar(
-                    ry, rh, ry_end, is_present, f'{full}_yiv'))
+                if is_optional:
+                    is_present = model.NewBoolVar(f'{full}_present')
+                    x_intervals.append(model.NewOptionalIntervalVar(
+                        rx, rw, rx_end, is_present, f'{full}_xiv'))
+                    y_intervals.append(model.NewOptionalIntervalVar(
+                        ry, rh, ry_end, is_present, f'{full}_yiv'))
+                    model.Add(rx_end <= width).OnlyEnforceIf(is_present)
+                    model.Add(ry_end <= depth).OnlyEnforceIf(is_present)
+                else:
+                    is_present = None
+                    x_intervals.append(model.NewIntervalVar(rx, rw, rx_end, f'{full}_xiv'))
+                    y_intervals.append(model.NewIntervalVar(ry, rh, ry_end, f'{full}_yiv'))
+                    model.Add(rx_end <= width)
+                    model.Add(ry_end <= depth)
 
-                model.Add(rx_end <= width).OnlyEnforceIf(is_present)
-                model.Add(ry_end <= depth).OnlyEnforceIf(is_present)
+                # Width / height upper bounds
+                if spec.max_w_m is not None:
+                    model.Add(rw <= u(spec.max_w_m))
+                if spec.max_h_m is not None:
+                    model.Add(rh <= u(spec.max_h_m))
 
-                room_area = model.NewIntVar(0, max_dim ** 2, f'{full}_area')
-                model.AddMultiplicationEquality(room_area, [rw, rh])
-                model.Add(room_area >= u2(ba)).OnlyEnforceIf(is_present)
+                # Area constraints
+                if spec.min_area_m2 > 0 or spec.max_area_m2 is not None:
+                    room_area = model.NewIntVar(0, max_dim ** 2, f'{full}_area')
+                    model.AddMultiplicationEquality(room_area, [rw, rh])
+                    if spec.min_area_m2 > 0:
+                        if is_present is not None:
+                            model.Add(room_area >= u2(spec.min_area_m2)).OnlyEnforceIf(is_present)
+                        else:
+                            model.Add(room_area >= u2(spec.min_area_m2))
+                    if spec.max_area_m2 is not None:
+                        model.Add(room_area <= u2(spec.max_area_m2))
 
-                # Aspect ratio (unconditional — holds when present OR not)
-                model.Add(2 * rw >= rh)
-                model.Add(2 * rh >= rw)
+                # Aspect ratio (unconditional — holds regardless of presence)
+                model.Add(asp * rw >= 10 * rh)
+                model.Add(asp * rh >= 10 * rw)
 
-                bedroom_bools.append(is_present)
-                room_vars.append((f'bedroom_{i + 1}', rx, ry, rw, rh, is_present))
+                if is_present is not None:
+                    bools_for_spec.append(is_present)
+                    if spec.name == 'bedroom':
+                        bedroom_bools.append(is_present)
+
+                room_vars.append((inst_name, rx, ry, rw, rh, is_present))
+
+            # Count constraints for optional specs
+            if bools_for_spec:
+                model.Add(cp_model.LinearExpr.Sum(bools_for_spec) >= spec.count_min)
 
         model.AddNoOverlap2D(x_intervals, y_intervals)
         floors_vars.append(room_vars)
 
-    # 7. Minimum bedroom count
-    model.Add(cp_model.LinearExpr.Sum(bedroom_bools) >= bedroom_count.start)
+    # 7. Minimum bedroom count (enforced per-spec above; add global guard)
+    if bedroom_bools:
+        model.Add(cp_model.LinearExpr.Sum(bedroom_bools) >= 1)
 
     # 8. Multi-objective (all terms in grid units)
     #    + w_south  × width          (採光: south facade length)
@@ -260,12 +271,16 @@ ROOM_COLORS = {
     'ldk':       '#A9DFBF',
     'bath':      '#D7BDE2',
     'laundry':   '#A8D8EA',
-    'toilet_1f': '#FAD7A0',
-    'toilet_2f': '#FAD7A0',
+    'toilet':    '#FAD7A0',
     'bedroom_1': '#F9E79F',
     'bedroom_2': '#FDEBD0',
     'bedroom_3': '#FADBD8',
 }
+
+
+def room_color(name):
+    """Look up color by exact name, then by base name (before last '_')."""
+    return ROOM_COLORS.get(name) or ROOM_COLORS.get(name.rsplit('_', 1)[0], '#EAECEE')
 
 
 def visualize(solver, ax_var, ay_var, width, depth, floors_vars, scale, grid_w, grid_h,
@@ -318,7 +333,7 @@ def visualize(solver, ax_var, ay_var, width, depth, floors_vars, scale, grid_w, 
             y_m = AY + solver.Value(ry) / scale
             w_m = solver.Value(rw) / scale
             h_m = solver.Value(rh) / scale
-            color = ROOM_COLORS.get(name, '#EAECEE')
+            color = room_color(name)
             subplot.add_patch(patches.Rectangle(
                 (x_m, y_m), w_m, h_m,
                 linewidth=1.2, edgecolor='#555', facecolor=color,
