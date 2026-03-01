@@ -33,6 +33,16 @@ The project uses two different OR-Tools solvers:
 
 - **`sample_solver.py`** — Uses `pywraplp.Solver` (GLOP, linear programming). A basic LP example for reference.
 
+## Workflow Convention
+
+After every task or subtask: summarize what was done, what happened, and what comes next — then read it aloud with `say`:
+
+```bash
+~/.local/bin/say "summary text here"
+```
+
+`say` is a WSL2 wrapper that speaks via Windows TTS (PowerShell `System.Speech`). It lives at `~/.local/bin/say`.
+
 ## Key Modeling Details
 
 - Grid is `20m × 20m` (site), discretized at 0.1m (`scale = 10`)
